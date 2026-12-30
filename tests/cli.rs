@@ -120,18 +120,25 @@ fn file_invalid_utf8_is_lossy_not_fatal() {
 }
 
 #[test]
-fn multiple_args_exit_two_with_usage() {
-    let output = run_lolcat(&["a", "b"], b"");
+fn multiple_files_are_echoed_in_order() {
+    let first = write_temp_file("multi-1.txt", b"first\n");
+    let second = write_temp_file("multi-2.txt", b"second\n");
+    let output = run_lolcat(&[first.to_str().unwrap(), second.to_str().unwrap()], b"");
+    let _ = fs::remove_file(&first);
+    let _ = fs::remove_file(&second);
 
-    assert_eq!(output.status.code(), Some(2));
-    assert!(output.stdout.is_empty());
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("at most one"), "stderr: {}", stderr);
-    assert!(
-        stderr.contains("Usage: lolcat [file]"),
-        "stderr: {}",
-        stderr
-    );
+    assert!(output.status.success(), "stderr: {:?}", output.stderr);
+    assert_eq!(output.stdout, b"first\nsecond\n");
+}
+
+#[test]
+fn file_then_dash_reads_file_then_stdin() {
+    let path = write_temp_file("file-then-dash.txt", b"from file\n");
+    let output = run_lolcat(&[path.to_str().unwrap(), "-"], b"from stdin\n");
+    let _ = fs::remove_file(&path);
+
+    assert!(output.status.success(), "stderr: {:?}", output.stderr);
+    assert_eq!(output.stdout, b"from file\nfrom stdin\n");
 }
 
 #[test]

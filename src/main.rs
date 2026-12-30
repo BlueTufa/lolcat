@@ -43,14 +43,14 @@ fn report_error(error: AppError) -> ExitCode {
         }
         AppError::Usage(message) => {
             let _ = writeln!(io::stderr(), "lolcat: {}", message);
-            let _ = writeln!(io::stderr(), "Usage: lolcat [file]");
+            let _ = writeln!(io::stderr(), "Usage: lolcat [file ...]");
             ExitCode::from(2)
         }
     }
 }
 
 fn run() -> Result<(), AppError> {
-    let input = parse_args(env::args_os().skip(1)).map_err(AppError::Usage)?;
+    let inputs = parse_args(env::args_os().skip(1)).map_err(AppError::Usage)?;
 
     // Apple Terminal sets TERM=xterm-256color but has no 24-bit colour
     // support (COLORTERM is unset), so `Colour::RGB` sequences would be
@@ -67,44 +67,53 @@ fn run() -> Result<(), AppError> {
     let stdout = io::stdout();
     let mut out = BufWriter::new(stdout.lock());
 
-    match input {
-        Input::Stdin => process_reader(
-            io::stdin().lock(),
-            &mut out,
-            &mut index,
-            use_color,
-            truecolor,
-        ),
-        Input::File(path) => {
-            let file = File::open(&path)?;
-            process_reader(
-                BufReader::new(file),
+    for input in inputs {
+        match input {
+            Input::Stdin => process_reader(
+                io::stdin().lock(),
                 &mut out,
                 &mut index,
                 use_color,
                 truecolor,
-            )
+            )?,
+            Input::File(path) => {
+                let file = File::open(&path)?;
+                process_reader(
+                    BufReader::new(file),
+                    &mut out,
+                    &mut index,
+                    use_color,
+                    truecolor,
+                )?
+            }
         }
-    }?;
+    }
 
     out.flush()?;
     Ok(())
 }
 
-/// Accepts zero arguments (stdin), one file, or `-` (stdin). Anything else
-/// is a usage error instead of silently falling back to stdin and hanging
-/// on a terminal.
-fn parse_args<I>(args: I) -> Result<Input, String>
+/// Accepts zero or more files, and `-` for stdin. With no arguments it reads
+/// stdin. Each argument is coloured in turn, as `cat` reads each file.
+fn parse_args<I>(args: I) -> Result<Vec<Input>, String>
 where
     I: IntoIterator<Item = OsString>,
 {
-    let mut args = args.into_iter();
-    match (args.next(), args.next()) {
-        (None, None) => Ok(Input::Stdin),
-        (Some(arg), None) if arg == OsStr::new("-") => Ok(Input::Stdin),
-        (Some(arg), None) => Ok(Input::File(PathBuf::from(arg))),
-        _ => Err("expected at most one file argument".to_string()),
-    }
+    let inputs: Vec<Input> = args
+        .into_iter()
+        .map(|arg| {
+            if arg == OsStr::new("-") {
+                Input::Stdin
+            } else {
+                Input::File(PathBuf::from(arg))
+            }
+        })
+        .collect();
+    Ok(if inputs.is_empty() {
+        vec![Input::Stdin]
+    } else {
+        inputs
+    })
 }
 
 fn should_color(is_terminal: bool, no_color: bool, term: Option<&str>) -> bool {
@@ -265,18 +274,30 @@ mod tests {
 
     #[test]
     fn parse_args_accepts_stdin_file_and_dash() {
-        assert_eq!(parse_args(Vec::<OsString>::new()), Ok(Input::Stdin));
-        assert_eq!(parse_args(vec![OsString::from("-")]), Ok(Input::Stdin));
+        assert_eq!(parse_args(Vec::<OsString>::new()), Ok(vec![Input::Stdin]));
+        assert_eq!(
+            parse_args(vec![OsString::from("-")]),
+            Ok(vec![Input::Stdin])
+        );
         assert_eq!(
             parse_args(vec![OsString::from("file.txt")]),
-            Ok(Input::File(PathBuf::from("file.txt")))
+            Ok(vec![Input::File(PathBuf::from("file.txt"))])
         );
     }
 
     #[test]
-    fn parse_args_rejects_multiple_files() {
-        assert!(parse_args(vec![OsString::from("a"), OsString::from("b")]).is_err());
-        assert!(parse_args(vec![OsString::from("-"), OsString::from("a")]).is_err());
+    fn parse_args_accepts_multiple_files() {
+        assert_eq!(
+            parse_args(vec![OsString::from("a"), OsString::from("b")]),
+            Ok(vec![
+                Input::File(PathBuf::from("a")),
+                Input::File(PathBuf::from("b")),
+            ])
+        );
+        assert_eq!(
+            parse_args(vec![OsString::from("-"), OsString::from("a")]),
+            Ok(vec![Input::Stdin, Input::File(PathBuf::from("a"))])
+        );
     }
 
     #[cfg(unix)]
@@ -288,10 +309,11 @@ mod tests {
 
         let arg = OsString::from_vec(vec![b'b', b'a', b'd', b'-', 0xff, b'.', b't', b'x', b't']);
         match parse_args(vec![arg]) {
-            Ok(Input::File(path)) => {
-                assert_eq!(path.as_os_str().as_bytes(), b"bad-\xff.txt")
-            }
-            other => panic!("expected a file input, got {:?}", other),
+            Ok(inputs) => match inputs.as_slice() {
+                [Input::File(path)] => assert_eq!(path.as_os_str().as_bytes(), b"bad-\xff.txt"),
+                other => panic!("expected one file input, got {:?}", other),
+            },
+            other => panic!("expected an input, got {:?}", other),
         }
     }
 
@@ -622,47 +644,57 @@ mod tests {
     fn parse_args_accepts_paths_and_empty_string() {
         assert_eq!(
             parse_args(args_of(&["relative/path.txt"])),
-            Ok(Input::File(PathBuf::from("relative/path.txt")))
+            Ok(vec![Input::File(PathBuf::from("relative/path.txt"))])
         );
         assert_eq!(
             parse_args(args_of(&["/absolute/path"])),
-            Ok(Input::File(PathBuf::from("/absolute/path")))
+            Ok(vec![Input::File(PathBuf::from("/absolute/path"))])
         );
         assert_eq!(
             parse_args(args_of(&["file with spaces.txt"])),
-            Ok(Input::File(PathBuf::from("file with spaces.txt")))
+            Ok(vec![Input::File(PathBuf::from("file with spaces.txt"))])
         );
         // No flag parsing: these are filenames, not options.
         assert_eq!(
             parse_args(args_of(&["--"])),
-            Ok(Input::File(PathBuf::from("--")))
+            Ok(vec![Input::File(PathBuf::from("--"))])
         );
         assert_eq!(
             parse_args(args_of(&["--help"])),
-            Ok(Input::File(PathBuf::from("--help")))
+            Ok(vec![Input::File(PathBuf::from("--help"))])
         );
         assert_eq!(
             parse_args(args_of(&[""])),
-            Ok(Input::File(PathBuf::from("")))
+            Ok(vec![Input::File(PathBuf::from(""))])
         );
     }
 
     #[test]
-    fn parse_args_rejects_three_or_more_and_reports_message() {
+    fn parse_args_accepts_three_files_and_dashes() {
         assert_eq!(
-            parse_args(args_of(&["a", "b", "c"])).unwrap_err(),
-            "expected at most one file argument"
+            parse_args(args_of(&["a", "b", "c"])),
+            Ok(vec![
+                Input::File(PathBuf::from("a")),
+                Input::File(PathBuf::from("b")),
+                Input::File(PathBuf::from("c")),
+            ])
         );
-        assert!(parse_args(args_of(&["a", "-"])).is_err());
-        assert!(parse_args(args_of(&["-", "-"])).is_err());
+        assert_eq!(
+            parse_args(args_of(&["a", "-"])),
+            Ok(vec![Input::File(PathBuf::from("a")), Input::Stdin])
+        );
+        assert_eq!(
+            parse_args(args_of(&["-", "-"])),
+            Ok(vec![Input::Stdin, Input::Stdin])
+        );
     }
 
     #[test]
     fn parse_args_accepts_any_iterator() {
-        assert_eq!(parse_args(std::iter::empty()), Ok(Input::Stdin));
+        assert_eq!(parse_args(std::iter::empty()), Ok(vec![Input::Stdin]));
         assert_eq!(
             parse_args(vec![OsString::from("-")].into_iter()),
-            Ok(Input::Stdin)
+            Ok(vec![Input::Stdin])
         );
     }
 
